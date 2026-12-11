@@ -3,6 +3,7 @@
 #include "trade_account.pb.h"
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/cancel_after.hpp>
+#include <boost/asio/cancel_at.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detail/chrono.hpp>
 #include <boost/asio/io_context.hpp>
@@ -139,6 +140,13 @@ struct OrderStatusInfo {
     trade::OrderState state;
 };
 
+struct AccountRuleUpdate {
+    uint64_t account_id;
+    uint64_t limit_order_cent;
+    uint64_t based_version;
+    bool paused;
+};
+
 class TradeAccountRepository {
     boost::asio::strand<boost::asio::io_context::executor_type> strand_;
     boost::mysql::connection_pool pool_;
@@ -152,11 +160,6 @@ class TradeAccountRepository {
     BrokerUpdateDecision decide_broker_state_update(trade::OrderState cur_state, trade::OrderState target_state);
     BrokerUpdateDecision decide_broker_snapshot_update(OrderRefreshPkg& pkg, uint64_t broker_version, uint8_t broker_state, uint64_t filled_quantiy,
         uint64_t fill_price_cent, std::string reject_reason);
-
-    // 事务类型函数，第一个参数为 mysql 连接的引言，第二个参数为到期时间
-    template<typename Handler>
-    auto with_transaction(Handler&& handler)
-        -> boost::asio::awaitable<typename std::invoke_result_t<Handler, boost::mysql::pooled_connection&, TimePoint&>::value_type::second_type>;
 public:
     TradeAccountRepository(boost::mysql::pool_params params, boost::asio::io_context& ioc);
     ~TradeAccountRepository();
@@ -177,5 +180,116 @@ public:
     boost::asio::awaitable<std::vector<OrderStatusInfo>> async_list_handle_order(uint16_t limit);
     boost::asio::awaitable<RET_CODE> async_dispatcher_refresh_data(OrderRefreshPkg refresh_pkg);
     boost::asio::awaitable<bool> async_bind_broker_order_id(uint64_t order_id, uint64_t broker_order_id);
+    // 刷新订单检测状态 指数退避重试 时间
     boost::asio::awaitable<bool> async_update_retry_info(uint64_t order_id, uint64_t retry_count, RET_CODE status);
+    // 账户设置交易管制规则
+    boost::asio::awaitable<std::optional<trade::AccountRuleVersion>> async_set_account_rule(AccountRuleUpdate);
+    // 账户获取自己当前交易管制规则
+    boost::asio::awaitable<std::optional<trade::AccountRuleInfo>> async_get_account_rule(uint64_t account_id);
+    // 获取网关存储的标的信息
+    boost::asio::awaitable<std::optional<trade::InstrumentInfo>> async_get_instrument_info(const trade::GetInstrumentRequest& request);
+
+    static constexpr uint16_t kSubmitRateMaxPerAccount = 5;
+    static constexpr uint16_t kSubmitRateLimitSecond = 10000;
+
+private:
+    // 事务类型函数，第一个参数为 mysql 连接的引用，第二个参数为到期时间
+    template<typename Handler>
+        auto with_transaction(Handler&& handler)
+            -> boost::asio::awaitable<typename std::invoke_result_t<Handler, boost::mysql::pooled_connection&, TimePoint&>::value_type::second_type>
+    {
+        auto deadline = boost::asio::chrono::steady_clock::now() + kRepositoryExcutionLimitInterval;
+        boost::mysql::pooled_connection conn;
+        std::exception_ptr failure;
+        bool closed_signal = false;
+        // 第一个参数为执行后返回码，第二个为返回给外界的值
+        using payload_t = typename std::invoke_result_t<Handler, boost::mysql::pooled_connection&, TimePoint&>::value_type::second_type;
+        try {
+            conn = co_await pool_.async_get_connection(
+                boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+            boost::mysql::results result;
+            co_await conn->async_execute("START TRANSACTION;", result,
+                    boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+
+            auto [code, res] = co_await handler(conn, deadline);
+
+            if (code == SQL_EXCUTED_CODE::OK) {
+                co_await conn->async_execute("COMMIT;", result,
+                    boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+            } else {
+                co_await conn->async_execute("ROLLBACK;", result,
+                    boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+            }
+            co_return res;
+        } catch (const boost::mysql::error_with_diagnostics& diag) {
+            failure = std::current_exception();
+            closed_signal = boost::mysql::is_fatal_error(diag.code());
+            SPDLOG_ERROR("MySQL error: {}.", diag.what());
+            SPDLOG_ERROR("Server message: {}", diag.get_diagnostics().server_message());
+        } catch (const boost::system::system_error& e) {
+            failure = std::current_exception();
+            closed_signal = true;
+            SPDLOG_ERROR("mysql system_error failed: {}", e.what());
+        }
+        catch (std::exception& e) {
+            failure = std::current_exception();
+            closed_signal = true;
+            SPDLOG_ERROR("mysql exception failed: {}", e.what());
+        }
+        if (failure) {
+            if (conn.valid() && closed_signal) {
+                // 判断为需要清理连接类型的异常错误
+                boost::system::error_code close_ec;
+                co_await conn->async_close(boost::asio::cancel_after(
+                    std::chrono::milliseconds(300),
+                    boost::asio::redirect_error(boost::asio::use_awaitable, close_ec)));
+            }
+            std::rethrow_exception(failure);
+        }
+        co_return payload_t{};
+    }
+
+    // 不需要事务类型的sql业务使用模板函数，第一个参数为 mysql 连接的引用，第二个参数为到期时间
+    template<typename Handler>
+        auto with_connection(Handler&& handler)
+            -> boost::asio::awaitable<typename std::invoke_result_t<Handler, boost::mysql::pooled_connection&, TimePoint&>::value_type>
+    {
+        auto deadline = boost::asio::chrono::steady_clock::now() + kRepositoryExcutionLimitInterval;
+        boost::mysql::pooled_connection conn;
+        std::exception_ptr failure;
+        bool closed_signal = false;
+        // 第一个参数为执行后返回码，第二个为返回给外界的值
+        using payload_t = typename std::invoke_result_t<Handler, boost::mysql::pooled_connection&, TimePoint&>::value_type;
+        try {
+            conn = co_await pool_.async_get_connection(
+                boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+            auto res = co_await handler(conn, deadline);
+            co_return res;
+        } catch (const boost::mysql::error_with_diagnostics& diag) {
+            failure = std::current_exception();
+            closed_signal = boost::mysql::is_fatal_error(diag.code());
+            SPDLOG_ERROR("MySQL error: {}.", diag.what());
+            SPDLOG_ERROR("Server message: {}", diag.get_diagnostics().server_message());
+        } catch (const boost::system::system_error& e) {
+            failure = std::current_exception();
+            closed_signal = true;
+            SPDLOG_ERROR("mysql system_error failed: {}", e.what());
+        }
+        catch (std::exception& e) {
+            failure = std::current_exception();
+            closed_signal = true;
+            SPDLOG_ERROR("mysql exception failed: {}", e.what());
+        }
+        if (failure) {
+            if (conn.valid() && closed_signal) {
+                // 判断为需要清理连接类型的异常错误
+                boost::system::error_code close_ec;
+                co_await conn->async_close(boost::asio::cancel_after(
+                    std::chrono::milliseconds(300),
+                    boost::asio::redirect_error(boost::asio::use_awaitable, close_ec)));
+            }
+            std::rethrow_exception(failure);
+        }
+        co_return payload_t{};
+    }
 };

@@ -1,6 +1,7 @@
 syntax = "proto3";
 
 package trade;
+import "google/protobuf/timestamp.proto";
 
 // 客户端查询trade用户账户数据
 message GetTradeAccountRequest {
@@ -76,9 +77,44 @@ message CancelOrderResponse {
     OrderState state = 2;
 }
 
+message AccountRuleRequest {
+    uint64 account_id = 1;
+};
+
+message AccountRuleInfo {
+    uint64 account_id = 1;
+    bool paused = 2;
+    uint64 max_order_cent = 3;
+    uint64 version = 4;
+    google.protobuf.Timestamp updated_at = 5;
+};
+
+message AccountRuleVersion {
+    uint64 account_id = 1;
+    uint64 version = 2;
+};
+
+message GetInstrumentRequest {
+    string symbol = 1;
+};
+
+message InstrumentInfo {
+    string symbol = 1;
+    string display_name = 2;
+    string description = 3;
+    uint64 metadata_version = 4;
+};
+
+ // Admin/Internal management RPC (RBAC omitted in local arena)
+
 service TradeAccount {
     rpc GetAccount(GetTradeAccountRequest) returns (GetTradeAccountResponse);
     rpc SubmitOrder(SubmitOrderRequest) returns (SubmitOrderResponse);
     rpc GetOrder(GetOrderRequest) returns (GetOrderResponse);
     rpc CancelOrder(CancelOrderRequest) returns (CancelOrderResponse);
+
+    rpc GetAccountRule(AccountRuleRequest) returns (AccountRuleInfo);
+    rpc SetAccountRule(AccountRuleInfo) returns (AccountRuleVersion);
+
+    rpc GetInstrument(GetInstrumentRequest) returns (InstrumentInfo);
 };

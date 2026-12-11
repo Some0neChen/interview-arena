@@ -1,7 +1,9 @@
 SET(TRADE_SERVER_SOURCE
     ${CMAKE_CURRENT_SOURCE_DIR}/repository/TradeAccountRepository.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/repository/TradeInstrumentRepository.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/broker/BrokerClient.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatcher/OrderDispatcher.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/redis/OrderRateLimitor.cpp
 )
 
 add_executable(trade_server
@@ -15,6 +17,7 @@ target_include_directories(trade_server PRIVATE
     reactor
     broker
     dispatcher
+    redis
 )
 
 target_link_libraries(trade_server PRIVATE

@@ -75,14 +75,13 @@ if port_open 13401; then
 fi
 
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DARENA_BUILD_ACCEPTANCE_TESTS=ON || exit 2
-cmake --build "$BUILD_DIR" --target trade_server submit_order_acceptance -j2 || exit 2
+cmake --build "$BUILD_DIR" --target trade_fault_server submit_order_acceptance -j2 || exit 2
 if [[ "$REMAINING" -eq 1 ]]; then
     command -v python3 >/dev/null || exit 2
     if port_open 13307 || port_open 13308; then
         printf '[ERROR] Fault proxy ports 13307/13308 must be free.\n' >&2
         exit 2
     fi
-    cmake --build "$BUILD_DIR" --target trade_fault_server -j2 || exit 2
 fi
 
 if [[ "$SERVER_BUDGET" -eq 1 ]]; then
@@ -96,7 +95,7 @@ suffix="${OUTPUT_DIR##*.}"
 # No '_' or '%' in a database name: database-level GRANT patterns must be exact.
 TEST_DB="tradewritefault$(date +%s)${BASHPID}${suffix,,}"
 [[ "$TEST_DB" =~ ^tradewritefault[a-z0-9]+$ && ${#TEST_DB} -le 64 ]] || exit 2
-SERVER_BIN="$BUILD_DIR/trade_server"
+SERVER_BIN="$BUILD_DIR/trade_fault_server"
 RUNNER_BIN="$BUILD_DIR/submit_order_acceptance"
 SERVER_PID=""
 RUNNER_PID=""
@@ -275,7 +274,7 @@ if [[ "$REMAINING" -eq 1 ]]; then
         fi
         (
             cd "$OUTPUT_DIR"
-            exec "$BUILD_DIR/trade_fault_server" "$pool_size" "$mysql_port"
+            exec "$SERVER_BIN" "$pool_size" "$mysql_port"
         ) > "$OUTPUT_DIR/$CURRENT_PHASE-server.log" 2>&1 &
         SERVER_PID=$!
         for ((i = 0; i < 100; ++i)); do
@@ -328,7 +327,7 @@ if port_open 13401; then
 fi
 (
     cd "$OUTPUT_DIR"
-    exec "$SERVER_BIN"
+    exec "$SERVER_BIN" 1 3306
 ) > "$OUTPUT_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 ready=0

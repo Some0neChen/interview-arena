@@ -62,61 +62,6 @@ TradeAccountRepository::~TradeAccountRepository()
     stop();
 }
 
-template<typename Handler>
-auto TradeAccountRepository::with_transaction(Handler&& handler)
-    -> boost::asio::awaitable<typename std::invoke_result_t<Handler, boost::mysql::pooled_connection&, TimePoint&>::value_type::second_type>
-{
-    auto deadline = boost::asio::chrono::steady_clock::now() + kRepositoryExcutionLimitInterval;
-    boost::mysql::pooled_connection conn;
-    std::exception_ptr failure;
-    bool closed_signal = false;
-    // 第一个参数为执行后返回码，第二个为返回给外界的值
-    using payload_t = typename std::invoke_result_t<Handler, boost::mysql::pooled_connection&, TimePoint&>::value_type::second_type;
-    try {
-        conn = co_await pool_.async_get_connection(
-            boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
-        boost::mysql::results result;
-        co_await conn->async_execute("START TRANSACTION;", result,
-                boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
-
-        auto [code, res] = co_await handler(conn, deadline);
-
-        if (code == SQL_EXCUTED_CODE::OK) {
-            co_await conn->async_execute("COMMIT;", result,
-                boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
-        } else {
-            co_await conn->async_execute("ROLLBACK;", result,
-                boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
-        }
-        co_return res;
-    } catch (const boost::mysql::error_with_diagnostics& diag) {
-        failure = std::current_exception();
-        closed_signal = boost::mysql::is_fatal_error(diag.code());
-        SPDLOG_ERROR("MySQL error: {}.", diag.what());
-        SPDLOG_ERROR("Server message: {}", diag.get_diagnostics().server_message());
-    } catch (const boost::system::system_error& e) {
-        failure = std::current_exception();
-        closed_signal = true;
-        SPDLOG_ERROR("mysql system_error failed: {}", e.what());
-    }
-    catch (std::exception& e) {
-        failure = std::current_exception();
-        closed_signal = true;
-        SPDLOG_ERROR("mysql exception failed: {}", e.what());
-    }
-    if (failure) {
-        if (conn.valid() && closed_signal) {
-            // 判断为需要清理连接类型的异常错误
-            boost::system::error_code close_ec;
-            co_await conn->async_close(boost::asio::cancel_after(
-                std::chrono::milliseconds(300),
-                boost::asio::redirect_error(boost::asio::use_awaitable, close_ec)));
-        }
-        std::rethrow_exception(failure);
-    }
-    co_return payload_t{};
-}
-
 boost::asio::awaitable<std::optional<Account>> TradeAccountRepository::async_get_account_by_id(uint64_t id)
 {
     co_return co_await boost::asio::co_spawn(strand_, [this, id]() -> boost::asio::awaitable<std::optional<Account>> {
@@ -192,7 +137,7 @@ boost::asio::awaitable<std::pair<grpc::StatusCode, std::optional<SubmitResult>>>
     auto deadline = boost::asio::chrono::steady_clock::now() + std::chrono::seconds(3);
     SubmitResult res;
     res.order_id = 0;
-    res.execute_state = trade::OrderState::ORDER_STATE_LOCAL_ACCEPTED;
+    res.execute_state = trade::OrderState::ORDER_STATE_UNSPECIFIED;
 
     // 防止溢出
     uint64_t cost = 0;
@@ -213,6 +158,26 @@ boost::asio::awaitable<std::pair<grpc::StatusCode, std::optional<SubmitResult>>>
         // 开启事务
         co_await conn->async_execute("START TRANSACTION;", result,
             boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+
+        // 查阅账户规则，判断本单是否被限额，能否被交易
+        co_await conn->async_execute(
+            boost::mysql::with_params(
+                "SELECT paused, max_order_cent FROM account_strategy_rules WHERE account_id = {} for share;",
+                account_id),
+            result,
+            boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+        if (result.rows().empty()) {
+            co_await conn->async_execute("ROLLBACK;", result,
+                boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
+            co_return std::make_pair(grpc::StatusCode::NOT_FOUND, std::move(res));
+        }
+        bool is_paused = result.rows()[0][0].as_int64() == 1;
+        auto max_order_cent = result.rows()[0][1].as_uint64();
+        if (is_paused || max_order_cent < cost) {
+            co_await conn->async_execute("ROLLBACK;", result,
+                boost::asio::cancel_at(deadline, boost::asio::use_awaitable)); 
+            co_return std::make_pair(grpc::StatusCode::FAILED_PRECONDITION, std::move(res));
+        }
 
         // 先将本次操作插入订单表 orders 中
         boost::mysql::error_code ec;
@@ -354,6 +319,7 @@ boost::asio::awaitable<std::pair<grpc::StatusCode, std::optional<SubmitResult>>>
             co_return std::make_pair(ret_code, std::move(res));
         }
 
+        res.execute_state = trade::OrderState::ORDER_STATE_LOCAL_ACCEPTED;
         co_await conn->async_execute("COMMIT;", result,
             boost::asio::cancel_at(deadline, boost::asio::use_awaitable));
         co_return std::make_pair(grpc::StatusCode::OK, std::move(res));
@@ -425,7 +391,7 @@ boost::asio::awaitable<std::pair<grpc::StatusCode, std::optional<Order>>> TradeA
         res.version = row[7].as_uint64();
 
         co_return std::make_pair(grpc::StatusCode::OK, std::move(res));
-        } catch (const boost::mysql::error_with_diagnostics& diag) {
+    } catch (const boost::mysql::error_with_diagnostics& diag) {
         failure = std::current_exception();
         closed_signal = boost::mysql::is_fatal_error(diag.code());
         SPDLOG_ERROR("MySQL error: {}.", diag.what());
@@ -1298,5 +1264,80 @@ boost::asio::awaitable<bool> TradeAccountRepository::async_update_retry_info(uin
             co_return std::make_pair(SQL_EXCUTED_CODE::ERR, false);
         }
         co_return std::make_pair(SQL_EXCUTED_CODE::OK, true);
+    });
+}
+
+// 账户设置交易管制规则
+boost::asio::awaitable<std::optional<trade::AccountRuleVersion>> TradeAccountRepository::async_set_account_rule(AccountRuleUpdate info)
+{
+    co_return co_await this->with_transaction([info](auto& conn, auto& endtime) mutable
+        -> boost::asio::awaitable<std::pair<SQL_EXCUTED_CODE, std::optional<trade::AccountRuleVersion>>> {
+        boost::mysql::results result;
+        uint64_t version = 0;
+        co_await conn->async_execute(
+            boost::mysql::with_params(
+                "SELECT version FROM account_strategy_rules WHERE account_id = {} for update;",
+                info.account_id),
+            result,
+            boost::asio::cancel_at(endtime, boost::asio::use_awaitable));
+        if (!result.rows().empty()) {
+            if (info.based_version != result.rows()[0][0].as_uint64()) {
+                co_return std::make_pair(SQL_EXCUTED_CODE::ERR, std::nullopt);
+            }
+            version = result.rows()[0][0].as_uint64();
+        } else if (info.based_version != 0) {
+            // 之前未曾插入，但客户端传入的版本号不为0
+            co_return std::make_pair(SQL_EXCUTED_CODE::ERR, std::nullopt);
+        }
+
+        ++version;
+
+        co_await conn->async_execute(
+            boost::mysql::with_params(
+                "INSERT INTO account_strategy_rules (account_id, paused, max_order_cent, version) "
+                "VALUES ({}, {}, {}, {}) AS incoming ON DUPLICATE KEY UPDATE "
+                "paused = incoming.paused, max_order_cent = incoming.max_order_cent, version = incoming.version;",
+                info.account_id, info.paused, info.limit_order_cent, version),
+            result,
+            boost::asio::cancel_at(endtime, boost::asio::use_awaitable));
+
+        // ON DUPLICATE KEY UPDATE 的 affected_rows() 规则为 新插入行为1 更新行为2
+        auto expected_affected_rows = version == 1 ? 1 : 2;
+        if (result.affected_rows() != expected_affected_rows) {
+            co_return std::make_pair(SQL_EXCUTED_CODE::ERR, std::nullopt);
+        }
+
+        trade::AccountRuleVersion res;
+        res.set_account_id(info.account_id);
+        res.set_version(version);
+        co_return std::make_pair(SQL_EXCUTED_CODE::OK, std::move(res));
+    });
+}
+
+// 账户获取自己当前交易管制规则
+boost::asio::awaitable<std::optional<trade::AccountRuleInfo>> TradeAccountRepository::async_get_account_rule(uint64_t account_id)
+{
+    co_return co_await this->with_transaction([account_id](auto& conn, auto& endtime) mutable
+        -> boost::asio::awaitable<std::pair<SQL_EXCUTED_CODE, std::optional<trade::AccountRuleInfo>>> {
+        boost::mysql::results result;
+        co_await conn->async_execute(
+            boost::mysql::with_params(
+                "SELECT paused, max_order_cent, version, "
+                "CAST(UNIX_TIMESTAMP(updated_at) AS SIGNED) FROM account_strategy_rules WHERE account_id = {};",
+                account_id),
+            result,
+            boost::asio::cancel_at(endtime, boost::asio::use_awaitable));
+        if (result.rows().empty()) {
+            co_return std::make_pair(SQL_EXCUTED_CODE::ERR, std::nullopt);
+        }
+
+        trade::AccountRuleInfo ret_info;
+        ret_info.set_account_id(account_id);
+        ret_info.set_paused(result.rows()[0][0].as_int64() == 1);
+        ret_info.set_max_order_cent(result.rows()[0][1].as_uint64());
+        ret_info.set_version(result.rows()[0][2].as_uint64());
+        ret_info.mutable_updated_at()->set_seconds((result.rows()[0][3].as_int64()));
+
+        co_return std::make_pair(SQL_EXCUTED_CODE::OK, std::move(ret_info));
     });
 }

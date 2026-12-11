@@ -206,6 +206,8 @@ bash test/script/m1_remaining_acceptance.sh
 
 `trade_fault_server` 只在 ARENA_BUILD_ACCEPTANCE_TESTS 开启时提供显式构建目标，复用真实 TradeAccountServiceImpl、各 Reactor 和 TradeAccountRepository.cpp，没有重写业务逻辑。新增的 CMake 配置仅位于 test/CMakeLists.txt；生产 main 仍默认池容量 1、MySQL 3306。
 
+M1 的写入回滚和故障注入两个分支都使用这个测试入口。仅这个可执行程序链接 `test/mysql_fault_limiter_stub.cpp` 作为限流器实现，不启动 Redis 连接，所有请求直接放行以触发待测的 MySQL 写事务。`trade_server` 仍链接真正的 `OrderRateLimitor.cpp`；M3 限流和 Redis 故障状态码必须用生产入口验收。
+
 验收入口用位置参数选择池大小 1/2/4 与 MySQL 3306/13307，连接重试间隔为 100ms、建连期限 2 秒，以缩短故障复现等待。13307 是本机测试代理，仅此场景关闭 MySQL TLS 以识别报文；普通直连和生产配置没有关闭 TLS。gRPC/Asio/Repository 的取消和停机处理没有为测试另写实现。
 
 这证明复用业务类在已测配置下的正确性，不是生产启动参数已改、生产重连延迟已测或性能已经提升。

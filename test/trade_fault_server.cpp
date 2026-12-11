@@ -1,4 +1,5 @@
 #include "AsioRuntime.h"
+#include "OrderRateLimitor.h"
 #include "TradeAccountRepository.h"
 #include "TradeAccountServiceImpl.h"
 #include "log_init.h"
@@ -46,7 +47,8 @@ int main(int argc, char** argv) {
     params.retry_interval = std::chrono::milliseconds(100);
     params.connect_timeout = std::chrono::seconds(2);
     TradeAccountRepository repository(std::move(params), runtime.get_io_context());
-    TradeAccountServiceImpl service(&runtime.get_io_context(), &repository);
+    AdmitRateLimitor limitor(&runtime);
+    TradeAccountServiceImpl service(&runtime.get_io_context(), &repository, limitor);
     grpc::ServerBuilder builder;
     builder.AddListeningPort("127.0.0.1:13401", grpc::InsecureServerCredentials());
     builder.RegisterService(&service);

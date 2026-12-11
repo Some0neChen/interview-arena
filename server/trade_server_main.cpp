@@ -1,5 +1,6 @@
 
 #include "AsioRuntime.h"
+#include "OrderRateLimitor.h"
 #include "TradeAccountRepository.h"
 #include <bits/types/sigset_t.h>
 #include <boost/asio/detail/chrono.hpp>
@@ -63,12 +64,15 @@ int main(int argc, char** argv)
     // 创建 account 数据库管理类
     auto account_repository = create_mysql_account_mgr(runtime->get_io_context());
 
+    // 本客户端命名
+    std::string name_space = "SolCelestial69";
     // 创建后台派单器
-    auto order_dispatcher = std::make_unique<OrderDispatcher>("SolCelestial69", account_repository.get(), runtime.get(), "127.0.0.1:3666");
+    auto order_dispatcher = std::make_unique<OrderDispatcher>(name_space, account_repository.get(), runtime.get(), "127.0.0.1:3666");
     order_dispatcher->start();
 
     // 创建 account 表管理服务
-    auto account_service_handle = std::make_unique<TradeAccountServiceImpl>(&runtime->get_io_context(), account_repository.get());
+    auto limitor = std::make_unique<AdmitRateLimitor>(runtime.get(), name_space);
+    auto account_service_handle = std::make_unique<TradeAccountServiceImpl>(&runtime->get_io_context(), account_repository.get(), *limitor);
 
     // 初始化grpc服务
     grpc::ServerBuilder builder;
@@ -92,7 +96,7 @@ int main(int argc, char** argv)
     g_server = builder.BuildAndStart();
     SPDLOG_INFO("[Server] Server listening on {}", server_address);
     // 用线程处理进程退出信号接收与处理
-    std::thread signal_handle_thread([&stop_signals, &account_repository, &runtime, &order_dispatcher]() {
+    std::thread signal_handle_thread([&stop_signals, &account_repository, &runtime, &order_dispatcher, &limitor]() {
         int signal = 0;
         // 同步等待信号触发后执行
         if (sigwait(&stop_signals, &signal) == 0) {
@@ -101,6 +105,7 @@ int main(int argc, char** argv)
             g_server->Shutdown(boost::asio::chrono::system_clock::now() +  boost::asio::chrono::seconds(3));
             order_dispatcher->stop();
             account_repository->stop();
+            limitor->stop();
             runtime->stop();
         }
     });
